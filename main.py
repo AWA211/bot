@@ -12,7 +12,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 
 # Необязательно: ID аккаунтов (через запятую), которым разрешено открывать бота.
-# Если не задавать переменную в Render, открыть сможет любой, кто напишет /start.
+# Если не указывать, открыть Mini App сможет любой, кто напишет /start.
 _raw_viewers = os.getenv("ALLOWED_VIEWER_IDS", "")
 ALLOWED_VIEWER_IDS = {int(x.strip()) for x in _raw_viewers.split(",") if x.strip().isdigit()}
 
@@ -85,7 +85,7 @@ async def save_message(msg: Message):
         await trim_db(conn, chat_id)
 
 
-# --- Команда /start для открытия Mini App с другого аккаунта ---
+# --- Команда /start для открытия Mini App ---
 
 @dp.message(CommandStart(), F.chat.type == "private")
 async def cmd_start(message: Message):
@@ -128,7 +128,7 @@ async def lifespan(app: FastAPI):
         await bot.set_webhook(
             url=f"{RENDER_EXTERNAL_URL}/webhook",
             allowed_updates=["message", "business_message", "edited_business_message"],
-            drop_pending_updates=True,
+            drop_pending_updates=False,
         )
     yield
     if pool:
@@ -137,6 +137,11 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 
 @app.post("/webhook")
@@ -330,7 +335,6 @@ async def mini_app():
                 }
                 data.forEach(m => {
                     const div = document.createElement('div');
-                    // Если отправитель не собеседник — значит это владелец бизнес-аккаунта
                     const isOwner = m.sender_id !== currentChatId;
                     div.className = 'msg' + (isOwner ? ' owner' : '');
                     const time = new Date(m.date * 1000).toLocaleString([], {
