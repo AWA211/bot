@@ -11,6 +11,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 
+# Необязательно: ID аккаунтов (через запятую), которым разрешено открывать бота.
+# Если не задавать переменную в Render, открыть сможет любой, кто напишет /start.
+_raw_viewers = os.getenv("ALLOWED_VIEWER_IDS", "")
+ALLOWED_VIEWER_IDS = {int(x.strip()) for x in _raw_viewers.split(",") if x.strip().isdigit()}
+
 MAX_MESSAGES = 1000
 
 bot = Bot(token=BOT_TOKEN)
@@ -26,8 +31,7 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS chats (
                 chat_id BIGINT PRIMARY KEY,
                 username TEXT,
-                name TEXT,
-                chat_type TEXT DEFAULT 'private'
+                name TEXT
             )
         """)
         await conn.execute("""
@@ -41,7 +45,9 @@ async def init_db():
                 date BIGINT
             )
         """)
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages (chat_id, date DESC, id DESC)")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages (chat_id, date DESC, id DESC)"
+        )
 
 
 async def trim_db(conn, chat_id: int):
@@ -55,27 +61,21 @@ async def trim_db(conn, chat_id: int):
 
 async def save_message(msg: Message):
     chat_id = msg.chat.id
-    chat_type = msg.chat.type
-    chat_name = msg.chat.title or msg.chat.full_name or msg.chat.username or str(chat_id)
+    chat_name = msg.chat.full_name or msg.chat.username or str(chat_id)
     chat_username = msg.chat.username.lower() if msg.chat.username else None
 
     content = msg.text or msg.caption or f"[{msg.content_type}]"
-    if msg.from_user:
-        sender_id = msg.from_user.id
-        sender_name = msg.from_user.full_name
-    else:
-        sender_id = chat_id
-        sender_name = chat_name
+    sender_id = msg.from_user.id if msg.from_user else 0
+    sender_name = msg.from_user.full_name if msg.from_user else "Unknown"
 
     async with pool.acquire() as conn:
         await conn.execute("""
-            INSERT INTO chats (chat_id, username, name, chat_type)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO chats (chat_id, username, name)
+            VALUES ($1, $2, $3)
             ON CONFLICT (chat_id) DO UPDATE
             SET username = COALESCE(EXCLUDED.username, chats.username),
-                name = EXCLUDED.name,
-                chat_type = EXCLUDED.chat_type
-        """, chat_id, chat_username, chat_name, chat_type)
+                name = EXCLUDED.name
+        """, chat_id, chat_username, chat_name)
 
         await conn.execute("""
             INSERT INTO messages (chat_id, tg_message_id, sender_id, sender_name, text, date)
@@ -85,32 +85,24 @@ async def save_message(msg: Message):
         await trim_db(conn, chat_id)
 
 
-async def update_edited_message(msg: Message):
-    content = msg.text or msg.caption or f"[{msg.content_type}]"
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            UPDATE messages SET text = $1
-            WHERE chat_id = $2 AND tg_message_id = $3
-        """, f"{content} (ред.)", msg.chat.id, msg.message_id)
-
-
-# --- Команды бота ---
+# --- Команда /start для открытия Mini App с другого аккаунта ---
 
 @dp.message(CommandStart(), F.chat.type == "private")
 async def cmd_start(message: Message):
+    if ALLOWED_VIEWER_IDS and message.from_user.id not in ALLOWED_VIEWER_IDS:
+        await message.answer("Доступ запрещён.")
+        return
+
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(
-            text="Открыть все чаты",
+            text="Открыть переписки",
             web_app=WebAppInfo(url=f"{RENDER_EXTERNAL_URL}/")
         )
     ]])
-    await message.answer(
-        "Все личные чаты (через Business) и группы, куда добавлен бот, сохраняются автоматически в PostgreSQL.",
-        reply_markup=kb,
-    )
+    await message.answer("Нажмите кнопку ниже, чтобы открыть сохранённые чаты:", reply_markup=kb)
 
 
-# --- Перехват всех чатов ---
+# --- Перехват ТОЛЬКО автоматизированных чатов (Telegram Business) ---
 
 @dp.business_message()
 async def handle_business_message(message: Message):
@@ -119,27 +111,12 @@ async def handle_business_message(message: Message):
 
 @dp.edited_business_message()
 async def handle_edited_business_message(message: Message):
-    await update_edited_message(message)
-
-
-@dp.message(F.chat.type.in_({"group", "supergroup"}))
-async def handle_group_message(message: Message):
-    await save_message(message)
-
-
-@dp.edited_message(F.chat.type.in_({"group", "supergroup"}))
-async def handle_edited_group_message(message: Message):
-    await update_edited_message(message)
-
-
-@dp.channel_post()
-async def handle_channel_post(message: Message):
-    await save_message(message)
-
-
-@dp.edited_channel_post()
-async def handle_edited_channel_post(message: Message):
-    await update_edited_message(message)
+    content = message.text or message.caption or f"[{message.content_type}]"
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            UPDATE messages SET text = $1
+            WHERE chat_id = $2 AND tg_message_id = $3
+        """, f"{content} (ред.)", message.chat.id, message.message_id)
 
 
 # --- FastAPI ---
@@ -150,11 +127,7 @@ async def lifespan(app: FastAPI):
     if RENDER_EXTERNAL_URL:
         await bot.set_webhook(
             url=f"{RENDER_EXTERNAL_URL}/webhook",
-            allowed_updates=[
-                "message", "edited_message",
-                "channel_post", "edited_channel_post",
-                "business_message", "edited_business_message"
-            ],
+            allowed_updates=["message", "business_message", "edited_business_message"],
             drop_pending_updates=True,
         )
     yield
@@ -178,11 +151,11 @@ async def telegram_webhook(request: Request):
 async def get_chats():
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT c.chat_id, c.username, c.name, c.chat_type,
+            SELECT c.chat_id, c.username, c.name,
                    COALESCE(MAX(m.date), 0) AS last_date
             FROM chats c
             LEFT JOIN messages m ON c.chat_id = m.chat_id
-            GROUP BY c.chat_id, c.username, c.name, c.chat_type
+            GROUP BY c.chat_id, c.username, c.name
             ORDER BY last_date DESC
         """)
         return JSONResponse([dict(r) for r in rows])
@@ -206,7 +179,6 @@ async def import_history(request: Request):
     payload = await request.json()
     chat_id = int(payload.get("chat_id", 0))
     chat_name = str(payload.get("chat_name", f"ID {chat_id}"))
-    chat_type = str(payload.get("chat_type", "private"))
     items = payload.get("messages", [])
 
     if not chat_id:
@@ -214,10 +186,10 @@ async def import_history(request: Request):
 
     async with pool.acquire() as conn:
         await conn.execute("""
-            INSERT INTO chats (chat_id, name, chat_type)
-            VALUES ($1, $2, $3)
+            INSERT INTO chats (chat_id, name)
+            VALUES ($1, $2)
             ON CONFLICT (chat_id) DO UPDATE SET name = EXCLUDED.name
-        """, chat_id, chat_name, chat_type)
+        """, chat_id, chat_name)
 
         await conn.execute("DELETE FROM messages WHERE chat_id = $1", chat_id)
         records = [
@@ -249,7 +221,7 @@ async def mini_app():
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Все чаты</title>
+        <title>Переписки</title>
         <script src="https://telegram.org/js/telegram-web-app.js"></script>
         <style>
             body {
@@ -282,7 +254,7 @@ async def mini_app():
                 background: var(--tg-theme-secondary-bg-color, #22303c);
                 align-self: flex-start; word-wrap: break-word;
             }
-            .msg.mine {
+            .msg.owner {
                 background: var(--tg-theme-button-color, #2b5278);
                 align-self: flex-end;
             }
@@ -304,15 +276,8 @@ async def mini_app():
         <script>
             const tg = window.Telegram.WebApp;
             tg.expand();
-            const myId = tg.initDataUnsafe?.user?.id || null;
 
             let currentChatId = null;
-
-            function typeIcon(t) {
-                if (t === 'group' || t === 'supergroup') return '👥 ';
-                if (t === 'channel') return '📢 ';
-                return '👤 ';
-            }
 
             function extractText(m) {
                 if (typeof m.text === 'string' && m.text.length) return m.text;
@@ -333,7 +298,7 @@ async def mini_app():
                 if (!chats.length) {
                     sel.innerHTML = '<option value="">Нет чатов</option>';
                     currentChatId = null;
-                    document.getElementById('status').textContent = 'Жду новые сообщения или result.json';
+                    document.getElementById('status').textContent = 'Жду сообщения из автоматизированных чатов';
                     document.getElementById('chat').innerHTML = '';
                     return;
                 }
@@ -341,7 +306,7 @@ async def mini_app():
                 chats.forEach(c => {
                     const opt = document.createElement('option');
                     opt.value = c.chat_id;
-                    opt.textContent = typeIcon(c.chat_type) + c.name + (c.username ? ` (@${c.username})` : '');
+                    opt.textContent = c.name + (c.username ? ` (@${c.username})` : '');
                     sel.appendChild(opt);
                 });
 
@@ -365,8 +330,9 @@ async def mini_app():
                 }
                 data.forEach(m => {
                     const div = document.createElement('div');
-                    const isMine = myId ? (m.sender_id === myId) : (m.sender_id !== currentChatId);
-                    div.className = 'msg' + (isMine ? ' mine' : '');
+                    // Если отправитель не собеседник — значит это владелец бизнес-аккаунта
+                    const isOwner = m.sender_id !== currentChatId;
+                    div.className = 'msg' + (isOwner ? ' owner' : '');
                     const time = new Date(m.date * 1000).toLocaleString([], {
                         day: '2-digit', month: '2-digit', hour: '2-digit', minute:'2-digit'
                     });
@@ -409,7 +375,6 @@ async def mini_app():
                         body: JSON.stringify({
                             chat_id: raw.id,
                             chat_name: raw.name || `ID ${raw.id}`,
-                            chat_type: raw.type === 'personal_chat' ? 'private' : 'supergroup',
                             messages: msgs
                         })
                     });
