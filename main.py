@@ -85,7 +85,6 @@ async def save_message(msg: Message, override_sender_name: str | None = None):
             media_type = "video_sticker"
             file_id = msg.sticker.file_id
         elif msg.sticker.is_animated:
-            # Для анимированных .tgs стикеров берём картинку-превью, если она есть
             if msg.sticker.thumbnail:
                 media_type = "sticker"
                 file_id = msg.sticker.thumbnail.file_id
@@ -187,7 +186,6 @@ async def telegram_webhook(request: Request):
 
 @app.get("/api/media/{file_id}")
 async def get_media(file_id: str):
-    """Проксирует фото и стикеры из Telegram в Mini App."""
     try:
         tg_file = await bot.get_file(file_id)
         buf = io.BytesIO()
@@ -351,13 +349,19 @@ async def mini_app():
             }
             #status { font-size: 11px; opacity: 0.65; margin-top: 6px; }
             #chat {
-                flex: 1; overflow-y: auto; padding: 12px;
-                display: flex; flex-direction: column; gap: 8px;
+                flex: 1; overflow-y: auto; padding: 10px 12px;
+                display: flex; flex-direction: column; gap: 6px;
             }
             .msg {
-                max-width: 82%; padding: 8px 12px; border-radius: 12px;
+                max-width: 78%;
+                min-width: 64px;
+                padding: 6px 10px;
+                border-radius: 14px;
                 background: var(--tg-theme-secondary-bg-color, #22303c);
-                align-self: flex-start; word-wrap: break-word; white-space: pre-wrap;
+                align-self: flex-start;
+                word-wrap: break-word;
+                line-height: 1.35;
+                font-size: 14.5px;
             }
             .msg.owner {
                 background: var(--tg-theme-button-color, #2b5278);
@@ -366,6 +370,9 @@ async def mini_app():
             .msg.sticker-msg {
                 background: transparent;
                 padding: 2px 4px;
+            }
+            .msg-text {
+                white-space: pre-wrap;
             }
             .chat-photo {
                 max-width: 100%;
@@ -380,8 +387,8 @@ async def mini_app():
                 object-fit: contain;
                 display: block;
             }
-            .author { font-size: 11px; opacity: 0.7; margin-bottom: 3px; }
-            .time { font-size: 10px; opacity: 0.5; text-align: right; margin-top: 4px; }
+            .author { font-size: 11px; opacity: 0.7; margin-bottom: 2px; font-weight: 500; }
+            .time { font-size: 10px; opacity: 0.55; text-align: right; margin-top: 3px; }
             .input-bar {
                 display: flex; gap: 8px; padding: 8px 12px;
                 border-top: 1px solid rgba(255,255,255,0.1);
@@ -512,13 +519,8 @@ async def mini_app():
                         }
                     }
 
-                    const textHtml = m.text ? `<div>${m.text.replace(/</g, '&lt;')}</div>` : '';
-                    div.innerHTML = `
-                        <div class="author">${m.sender_name}</div>
-                        ${mediaHtml}
-                        ${textHtml}
-                        <div class="time">${time}</div>
-                    `;
+                    const textHtml = m.text ? `<div class="msg-text">${m.text.replace(/</g, '&lt;')}</div>` : '';
+                    div.innerHTML = `<div class="author">${m.sender_name}</div>${mediaHtml}${textHtml}<div class="time">${time}</div>`;
                     chat.appendChild(div);
                 });
 
