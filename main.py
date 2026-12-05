@@ -1,177 +1,145 @@
 import os
-import aiosqlite
+import asyncpg
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Update, Message, WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+DATABASE_URL = os.getenv("DATABASE_URL")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 
-DB_PATH = "messages.db"
 MAX_MESSAGES = 1000
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+pool: asyncpg.Pool | None = None
 
 
 async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
+    global pool
+    pool = await asyncpg.create_pool(DATABASE_URL)
+    async with pool.acquire() as conn:
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS chats (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id INTEGER UNIQUE,
-                username TEXT UNIQUE,
-                name TEXT
+                chat_id BIGINT PRIMARY KEY,
+                username TEXT,
+                name TEXT,
+                chat_type TEXT DEFAULT 'private'
             )
         """)
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id INTEGER,
-                tg_message_id INTEGER,
-                sender_id INTEGER,
+                id SERIAL PRIMARY KEY,
+                chat_id BIGINT,
+                tg_message_id BIGINT,
+                sender_id BIGINT,
                 sender_name TEXT,
                 text TEXT,
-                date INTEGER
+                date BIGINT
             )
         """)
-        await db.commit()
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages (chat_id, date DESC, id DESC)")
 
 
-async def trim_db(db, chat_id: int):
-    await db.execute(f"""
+async def trim_db(conn, chat_id: int):
+    await conn.execute("""
         DELETE FROM messages
-        WHERE chat_id = ? AND id NOT IN (
-            SELECT id FROM messages WHERE chat_id = ? ORDER BY date DESC, id DESC LIMIT {MAX_MESSAGES}
+        WHERE chat_id = $1 AND id NOT IN (
+            SELECT id FROM messages WHERE chat_id = $1 ORDER BY date DESC, id DESC LIMIT $2
         )
-    """, (chat_id, chat_id))
-
-
-async def is_tracked_and_sync(chat_id: int, username: str | None, full_name: str) -> bool:
-    """Проверяет, отслеживается ли чат, и обновляет его ID/имя в базе."""
-    uname = username.lower() if username else None
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "SELECT id, chat_id, username FROM chats WHERE chat_id = ? OR (username IS NOT NULL AND username = ?)",
-            (chat_id, uname),
-        )
-        rows = await cursor.fetchall()
-        if not rows:
-            return False
-
-        # Если были отдельные записи (по username и по chat_id из JSON), объединяем их
-        if len(rows) > 1:
-            await db.execute("DELETE FROM chats WHERE username = ? AND chat_id IS NULL", (uname,))
-
-        await db.execute(
-            "UPDATE chats SET chat_id = ?, username = COALESCE(?, username), name = ? WHERE chat_id = ? OR username = ?",
-            (chat_id, uname, full_name, chat_id, uname),
-        )
-        await db.commit()
-        return True
+    """, chat_id, MAX_MESSAGES)
 
 
 async def save_message(msg: Message):
     chat_id = msg.chat.id
-    content = msg.text or msg.caption or f"[{msg.content_type}]"
-    sender_name = msg.from_user.full_name if msg.from_user else "Unknown"
-    sender_id = msg.from_user.id if msg.from_user else 0
+    chat_type = msg.chat.type
+    chat_name = msg.chat.title or msg.chat.full_name or msg.chat.username or str(chat_id)
+    chat_username = msg.chat.username.lower() if msg.chat.username else None
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO messages (chat_id, tg_message_id, sender_id, sender_name, text, date) VALUES (?, ?, ?, ?, ?, ?)",
-            (chat_id, msg.message_id, sender_id, sender_name, content, int(msg.date.timestamp())),
-        )
-        await trim_db(db, chat_id)
-        await db.commit()
+    content = msg.text or msg.caption or f"[{msg.content_type}]"
+    if msg.from_user:
+        sender_id = msg.from_user.id
+        sender_name = msg.from_user.full_name
+    else:
+        sender_id = chat_id
+        sender_name = chat_name
+
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO chats (chat_id, username, name, chat_type)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (chat_id) DO UPDATE
+            SET username = COALESCE(EXCLUDED.username, chats.username),
+                name = EXCLUDED.name,
+                chat_type = EXCLUDED.chat_type
+        """, chat_id, chat_username, chat_name, chat_type)
+
+        await conn.execute("""
+            INSERT INTO messages (chat_id, tg_message_id, sender_id, sender_name, text, date)
+            VALUES ($1, $2, $3, $4, $5, $6)
+        """, chat_id, msg.message_id, sender_id, sender_name, content, int(msg.date.timestamp()))
+
+        await trim_db(conn, chat_id)
+
+
+async def update_edited_message(msg: Message):
+    content = msg.text or msg.caption or f"[{msg.content_type}]"
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            UPDATE messages SET text = $1
+            WHERE chat_id = $2 AND tg_message_id = $3
+        """, f"{content} (ред.)", msg.chat.id, msg.message_id)
 
 
 # --- Команды бота ---
 
-@dp.message(CommandStart())
+@dp.message(CommandStart(), F.chat.type == "private")
 async def cmd_start(message: Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(
-            text="Открыть историю чатов",
+            text="Открыть все чаты",
             web_app=WebAppInfo(url=f"{RENDER_EXTERNAL_URL}/")
         )
     ]])
     await message.answer(
-        "Отправьте мне `@username` человека, чтобы начать сохранять переписку с ним.\n\n"
-        "Команды:\n"
-        "• `/list` — список отслеживаемых\n"
-        "• `/del @username` — убрать из списка",
-        parse_mode="Markdown",
+        "Все личные чаты (через Business) и группы, куда добавлен бот, сохраняются автоматически в PostgreSQL.",
         reply_markup=kb,
     )
 
 
-@dp.message(Command("list"))
-async def cmd_list(message: Message):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("SELECT name, username, chat_id FROM chats ORDER BY id DESC")
-        rows = await cursor.fetchall()
-    if not rows:
-        await message.answer("Список пока пуст. Отправьте `@username`, чтобы добавить.", parse_mode="Markdown")
-        return
-    lines = []
-    for name, uname, cid in rows:
-        u_str = f"@{uname}" if uname else f"ID {cid}"
-        lines.append(f"• {name or u_str} ({u_str})")
-    await message.answer("Отслеживаемые чаты:\n" + "\n".join(lines))
-
-
-@dp.message(Command("del"))
-async def cmd_del(message: Message):
-    parts = (message.text or "").split()
-    if len(parts) < 2:
-        await message.answer("Напишите так: `/del @username`", parse_mode="Markdown")
-        return
-    uname = parts[1].lstrip("@").lower()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM chats WHERE username = ?", (uname,))
-        await db.commit()
-    await message.answer(f"Пользователь @{uname} удалён из отслеживания.")
-
-
-@dp.message(F.text.startswith("@"))
-async def add_username(message: Message):
-    uname = message.text.strip().split()[0].lstrip("@").lower()
-    if not uname:
-        return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT OR IGNORE INTO chats (username, name) VALUES (?, ?)",
-            (uname, f"@{uname}"),
-        )
-        await db.commit()
-    await message.answer(f"✅ Добавил @{uname}. Все новые сообщения в этом чате будут сохраняться в Mini App.")
-
-
-# --- Перехват бизнес-сообщений ---
+# --- Перехват всех чатов ---
 
 @dp.business_message()
 async def handle_business_message(message: Message):
-    full_name = message.chat.full_name or message.chat.username or str(message.chat.id)
-    if await is_tracked_and_sync(message.chat.id, message.chat.username, full_name):
-        await save_message(message)
+    await save_message(message)
 
 
 @dp.edited_business_message()
 async def handle_edited_business_message(message: Message):
-    full_name = message.chat.full_name or message.chat.username or str(message.chat.id)
-    if not await is_tracked_and_sync(message.chat.id, message.chat.username, full_name):
-        return
-    content = message.text or message.caption or f"[{message.content_type}]"
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE messages SET text = ? WHERE chat_id = ? AND tg_message_id = ?",
-            (f"{content} (ред.)", message.chat.id, message.message_id),
-        )
-        await db.commit()
+    await update_edited_message(message)
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}))
+async def handle_group_message(message: Message):
+    await save_message(message)
+
+
+@dp.edited_message(F.chat.type.in_({"group", "supergroup"}))
+async def handle_edited_group_message(message: Message):
+    await update_edited_message(message)
+
+
+@dp.channel_post()
+async def handle_channel_post(message: Message):
+    await save_message(message)
+
+
+@dp.edited_channel_post()
+async def handle_edited_channel_post(message: Message):
+    await update_edited_message(message)
 
 
 # --- FastAPI ---
@@ -182,10 +150,16 @@ async def lifespan(app: FastAPI):
     if RENDER_EXTERNAL_URL:
         await bot.set_webhook(
             url=f"{RENDER_EXTERNAL_URL}/webhook",
-            allowed_updates=["message", "business_message", "edited_business_message"],
+            allowed_updates=[
+                "message", "edited_message",
+                "channel_post", "edited_channel_post",
+                "business_message", "edited_business_message"
+            ],
             drop_pending_updates=True,
         )
     yield
+    if pool:
+        await pool.close()
     await bot.session.close()
 
 
@@ -202,62 +176,69 @@ async def telegram_webhook(request: Request):
 
 @app.get("/api/chats")
 async def get_chats():
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            "SELECT chat_id, username, name FROM chats WHERE chat_id IS NOT NULL ORDER BY id DESC"
-        )
-        rows = await cursor.fetchall()
-        return JSONResponse([dict(row) for row in rows])
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT c.chat_id, c.username, c.name, c.chat_type,
+                   COALESCE(MAX(m.date), 0) AS last_date
+            FROM chats c
+            LEFT JOIN messages m ON c.chat_id = m.chat_id
+            GROUP BY c.chat_id, c.username, c.name, c.chat_type
+            ORDER BY last_date DESC
+        """)
+        return JSONResponse([dict(r) for r in rows])
 
 
 @app.get("/api/messages")
 async def get_messages(chat_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            f"SELECT sender_id, sender_name, text, date FROM messages WHERE chat_id = ? ORDER BY date ASC, id ASC LIMIT {MAX_MESSAGES}",
-            (chat_id,),
-        )
-        rows = await cursor.fetchall()
-        return JSONResponse([dict(row) for row in rows])
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT sender_id, sender_name, text, date
+            FROM messages
+            WHERE chat_id = $1
+            ORDER BY date ASC, id ASC
+            LIMIT $2
+        """, chat_id, MAX_MESSAGES)
+        return JSONResponse([dict(r) for r in rows])
 
 
 @app.post("/api/import")
 async def import_history(request: Request):
-    """Автоматически привязывает result.json к нужному пользователю по chat_id из файла."""
     payload = await request.json()
     chat_id = int(payload.get("chat_id", 0))
     chat_name = str(payload.get("chat_name", f"ID {chat_id}"))
+    chat_type = str(payload.get("chat_type", "private"))
     items = payload.get("messages", [])
 
     if not chat_id:
         return JSONResponse({"ok": False, "error": "В файле не найден ID чата"}, status_code=400)
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        # Создаём или обновляем чат (он автоматически становится отслеживаемым)
-        await db.execute(
-            "INSERT INTO chats (chat_id, name) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET name = excluded.name",
-            (chat_id, chat_name),
-        )
-        # Обновляем историю именно для этого пользователя
-        await db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
-        for m in items[-MAX_MESSAGES:]:
-            await db.execute(
-                "INSERT INTO messages (chat_id, tg_message_id, sender_id, sender_name, text, date) VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    chat_id,
-                    int(m.get("tg_message_id", 0)),
-                    int(m.get("sender_id", 0)),
-                    str(m.get("sender_name", "Unknown")),
-                    str(m.get("text", "")),
-                    int(m.get("date", 0)),
-                ),
-            )
-        await trim_db(db, chat_id)
-        await db.commit()
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO chats (chat_id, name, chat_type)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (chat_id) DO UPDATE SET name = EXCLUDED.name
+        """, chat_id, chat_name, chat_type)
 
-    return {"ok": True, "chat_id": chat_id, "chat_name": chat_name, "imported": len(items[-MAX_MESSAGES:])}
+        await conn.execute("DELETE FROM messages WHERE chat_id = $1", chat_id)
+        records = [
+            (
+                chat_id,
+                int(m.get("tg_message_id", 0)),
+                int(m.get("sender_id", 0)),
+                str(m.get("sender_name", "Unknown")),
+                str(m.get("text", "")),
+                int(m.get("date", 0)),
+            )
+            for m in items[-MAX_MESSAGES:]
+        ]
+        if records:
+            await conn.executemany("""
+                INSERT INTO messages (chat_id, tg_message_id, sender_id, sender_name, text, date)
+                VALUES ($1, $2, $3, $4, $5, $6)
+            """, records)
+        await trim_db(conn, chat_id)
+
+    return {"ok": True, "chat_id": chat_id, "chat_name": chat_name, "imported": len(records)}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -268,7 +249,7 @@ async def mini_app():
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>История чатов</title>
+        <title>Все чаты</title>
         <script src="https://telegram.org/js/telegram-web-app.js"></script>
         <style>
             body {
@@ -323,8 +304,15 @@ async def mini_app():
         <script>
             const tg = window.Telegram.WebApp;
             tg.expand();
+            const myId = tg.initDataUnsafe?.user?.id || null;
 
             let currentChatId = null;
+
+            function typeIcon(t) {
+                if (t === 'group' || t === 'supergroup') return '👥 ';
+                if (t === 'channel') return '📢 ';
+                return '👤 ';
+            }
 
             function extractText(m) {
                 if (typeof m.text === 'string' && m.text.length) return m.text;
@@ -345,7 +333,7 @@ async def mini_app():
                 if (!chats.length) {
                     sel.innerHTML = '<option value="">Нет чатов</option>';
                     currentChatId = null;
-                    document.getElementById('status').textContent = 'Отправьте @username боту или загрузите result.json';
+                    document.getElementById('status').textContent = 'Жду новые сообщения или result.json';
                     document.getElementById('chat').innerHTML = '';
                     return;
                 }
@@ -353,7 +341,7 @@ async def mini_app():
                 chats.forEach(c => {
                     const opt = document.createElement('option');
                     opt.value = c.chat_id;
-                    opt.textContent = c.name + (c.username ? ` (@${c.username})` : '');
+                    opt.textContent = typeIcon(c.chat_type) + c.name + (c.username ? ` (@${c.username})` : '');
                     sel.appendChild(opt);
                 });
 
@@ -377,7 +365,7 @@ async def mini_app():
                 }
                 data.forEach(m => {
                     const div = document.createElement('div');
-                    const isMine = m.sender_id !== currentChatId;
+                    const isMine = myId ? (m.sender_id === myId) : (m.sender_id !== currentChatId);
                     div.className = 'msg' + (isMine ? ' mine' : '');
                     const time = new Date(m.date * 1000).toLocaleString([], {
                         day: '2-digit', month: '2-digit', hour: '2-digit', minute:'2-digit'
@@ -402,7 +390,7 @@ async def mini_app():
                 document.getElementById('status').textContent = 'Импорт...';
                 try {
                     const raw = JSON.parse(await file.text());
-                    if (!raw.id) throw new Error('Это не файл экспорта личного чата (нет поля id)');
+                    if (!raw.id) throw new Error('В файле нет поля id');
 
                     const msgs = (raw.messages || [])
                         .filter(m => m.type === 'message')
@@ -421,6 +409,7 @@ async def mini_app():
                         body: JSON.stringify({
                             chat_id: raw.id,
                             chat_name: raw.name || `ID ${raw.id}`,
+                            chat_type: raw.type === 'personal_chat' ? 'private' : 'supergroup',
                             messages: msgs
                         })
                     });
